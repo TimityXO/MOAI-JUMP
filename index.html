@@ -28,7 +28,7 @@
   #title-screen{
     position:fixed;inset:0;z-index:100;display:flex;flex-direction:column;
     align-items:center;justify-content:center;
-    background:var(--DARK);
+    background:var(--BG);
     /* concrete texture via repeating CSS pattern */
     background-image:
       repeating-linear-gradient(0deg,  rgba(0,0,0,0.03) 0px, rgba(0,0,0,0.03) 1px, transparent 1px, transparent 40px),
@@ -63,9 +63,9 @@
     font-family:'Bebas Neue',sans-serif;
     font-size:clamp(3rem,12vw,7rem);
     letter-spacing:0.06em;
-    color:var(--Y);
+    color:var(--DARK);
     /* solid offset shadow — brutalist */
-   
+    text-shadow:4px 4px 0 var(--Y), 8px 8px 0 var(--Y2);
     line-height:0.88;text-align:center;
   }
   .game-subtitle{
@@ -189,7 +189,7 @@
   <canvas id="canvas"></canvas>
   <div id="hud">
     <div>
-      <div class="hud-label">Bags</div>
+      <div class="hud-label">Score</div>
       <div class="hud-score" id="score-disp">0</div>
     </div>
     <div style="text-align:right">
@@ -204,7 +204,7 @@
   <div id="gameover-screen">
     <div class="go-moai">🗿</div>
     <div class="go-title">GAME OVER!</div>
-    <div class="go-score" id="go-score-txt">BAGS: 0</div>
+    <div class="go-score" id="go-score-txt">SCORE: 0</div>
     <div class="go-hi" id="go-hi-txt">BEST: 0</div>
     <button class="go-btn" id="retry-btn">🗿 TRY AGAIN</button>
     <button class="go-btn outline" id="menu-btn">MENU</button>
@@ -342,6 +342,8 @@ function startGame() {
 
   updateLivesHUD();
   updateScoreHUD();
+  lastMilestone = 0;
+  sndStart();
   gameState = 'playing';
 }
 
@@ -399,6 +401,203 @@ function makeObstacle(plat) {
 }
 
 /* ═══════════════════════════════════
+   SOUND ENGINE  (Web Audio API — no files)
+   All sounds synthesised procedurally.
+   AudioContext is created on first user
+   gesture to satisfy browser policy.
+═══════════════════════════════════ */
+let AC = null;         // AudioContext
+let masterGain = null; // master volume node
+let soundOn = true;
+
+function getAC() {
+  if (!AC) {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    masterGain = AC.createGain();
+    masterGain.gain.value = 0.55;
+    masterGain.connect(AC.destination);
+  }
+  if (AC.state === 'suspended') AC.resume();
+  return AC;
+}
+
+/* ── low-level helpers ── */
+function playTone({ freq=440, type='sine', vol=0.4, attack=0.005, decay=0.08, sustain=0.0, release=0.12, duration=0.2, detune=0, dest=null } = {}) {
+  if (!soundOn) return;
+  const ac = getAC();
+  const now = ac.currentTime;
+  const g = ac.createGain();
+  g.gain.setValueAtTime(0, now);
+  g.gain.linearRampToValueAtTime(vol, now + attack);
+  g.gain.linearRampToValueAtTime(sustain * vol, now + attack + decay);
+  g.gain.setValueAtTime(sustain * vol, now + duration - release);
+  g.gain.linearRampToValueAtTime(0, now + duration);
+  g.connect(dest || masterGain);
+
+  const osc = ac.createOscillator();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, now);
+  osc.detune.value = detune;
+  osc.connect(g);
+  osc.start(now);
+  osc.stop(now + duration + 0.01);
+}
+
+function playFreqSweep({ freqStart=400, freqEnd=200, type='sawtooth', vol=0.3, duration=0.18, dest=null } = {}) {
+  if (!soundOn) return;
+  const ac = getAC();
+  const now = ac.currentTime;
+  const g = ac.createGain();
+  g.gain.setValueAtTime(vol, now);
+  g.gain.exponentialRampToValueAtTime(0.001, now + duration);
+  g.connect(dest || masterGain);
+
+  const osc = ac.createOscillator();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freqStart, now);
+  osc.frequency.exponentialRampToValueAtTime(freqEnd, now + duration);
+  osc.connect(g);
+  osc.start(now);
+  osc.stop(now + duration + 0.01);
+}
+
+function playNoise({ vol=0.2, duration=0.1, highpass=0, lowpass=8000, dest=null } = {}) {
+  if (!soundOn) return;
+  const ac = getAC();
+  const now = ac.currentTime;
+  const bufLen = Math.ceil(ac.sampleRate * duration);
+  const buf = ac.createBuffer(1, bufLen, ac.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < bufLen; i++) d[i] = Math.random() * 2 - 1;
+
+  const src = ac.createBufferSource();
+  src.buffer = buf;
+
+  const g = ac.createGain();
+  g.gain.setValueAtTime(vol, now);
+  g.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+  let chain = src;
+  if (highpass > 0) {
+    const hp = ac.createBiquadFilter();
+    hp.type = 'highpass'; hp.frequency.value = highpass;
+    chain.connect(hp); chain = hp;
+  }
+  if (lowpass < 8000) {
+    const lp = ac.createBiquadFilter();
+    lp.type = 'lowpass'; lp.frequency.value = lowpass;
+    chain.connect(lp); chain = lp;
+  }
+  chain.connect(g);
+  g.connect(dest || masterGain);
+  src.start(now);
+}
+
+/* ── NAMED SOUNDS ── */
+
+// Normal jump — stony "bwop" thud + quick pitch rise
+function sndJump() {
+  if (!soundOn) return;
+  // Stone thud
+  playNoise({ vol:0.18, duration:0.06, highpass:200, lowpass:1200 });
+  // Pitch rise whistle
+  playFreqSweep({ freqStart:180, freqEnd:420, type:'sine', vol:0.22, duration:0.14 });
+  // Harmonic
+  playTone({ freq:260, type:'triangle', vol:0.10, attack:0.002, decay:0.05, release:0.06, duration:0.12 });
+}
+
+// Spring jump — boing! Higher and bouncier
+function sndSpring() {
+  if (!soundOn) return;
+  playFreqSweep({ freqStart:140, freqEnd:900, type:'sine', vol:0.35, duration:0.22 });
+  playFreqSweep({ freqStart:200, freqEnd:1100, type:'triangle', vol:0.18, duration:0.20 });
+  playNoise({ vol:0.10, duration:0.05, highpass:800, lowpass:4000 });
+}
+
+// Crumble — gravelly crack
+function sndCrumble() {
+  if (!soundOn) return;
+  playNoise({ vol:0.28, duration:0.18, highpass:80, lowpass:600 });
+  playFreqSweep({ freqStart:220, freqEnd:60, type:'sawtooth', vol:0.18, duration:0.20 });
+}
+
+// Hit / obstacle collision — ouch rumble
+function sndHit() {
+  if (!soundOn) return;
+  playNoise({ vol:0.38, duration:0.22, highpass:60, lowpass:400 });
+  playFreqSweep({ freqStart:300, freqEnd:55, type:'square', vol:0.28, duration:0.25 });
+  playTone({ freq:80, type:'sine', vol:0.20, attack:0.002, decay:0.18, release:0.05, duration:0.22 });
+}
+
+// Game over — descending doom chord
+function sndGameOver() {
+  if (!soundOn) return;
+  const ac = getAC();
+  // three descending tones
+  [320, 240, 160].forEach((f, i) => {
+    setTimeout(() => {
+      playTone({ freq:f, type:'sawtooth', vol:0.22, attack:0.01, decay:0.2, sustain:0.1, release:0.3, duration:0.55 });
+      playTone({ freq:f*1.5, type:'sine',    vol:0.10, attack:0.01, decay:0.15, release:0.25, duration:0.45 });
+    }, i * 200);
+  });
+  setTimeout(() => playNoise({ vol:0.20, duration:0.35, highpass:40, lowpass:250 }), 600);
+}
+
+// Score milestone — ascending ding
+function sndMilestone() {
+  if (!soundOn) return;
+  [523, 659, 784, 1047].forEach((f, i) => {
+    setTimeout(() => playTone({ freq:f, type:'sine', vol:0.18, attack:0.005, decay:0.08, release:0.12, duration:0.20 }), i * 80);
+  });
+}
+
+// Start game — ancient stone rumble + fanfare
+function sndStart() {
+  if (!soundOn) return;
+  playNoise({ vol:0.22, duration:0.30, highpass:60, lowpass:300 });
+  setTimeout(() => {
+    [220, 330, 440, 550].forEach((f, i) => {
+      setTimeout(() => playTone({ freq:f, type:'triangle', vol:0.20, attack:0.01, decay:0.10, release:0.14, duration:0.25 }), i * 70);
+    });
+  }, 150);
+}
+
+// Obstacle whoosh (spinner, seeker near miss)
+function sndWhoosh() {
+  if (!soundOn) return;
+  playFreqSweep({ freqStart:600, freqEnd:150, type:'sine', vol:0.10, duration:0.14 });
+}
+
+// Mute toggle button
+let muteBtn;
+function buildMuteBtn() {
+  muteBtn = document.createElement('button');
+  muteBtn.id = 'mute-btn';
+  muteBtn.textContent = '🔊';
+  muteBtn.style.cssText = `
+    position:fixed;bottom:14px;right:14px;z-index:200;
+    background:var(--Y);color:var(--DARK);border:2px solid var(--DARK);
+    font-size:18px;width:42px;height:42px;cursor:pointer;
+    box-shadow:3px 3px 0 var(--DARK);
+    display:flex;align-items:center;justify-content:center;
+    font-family:sans-serif;
+  `;
+  muteBtn.addEventListener('click', () => {
+    soundOn = !soundOn;
+    muteBtn.textContent = soundOn ? '🔊' : '🔇';
+    if (soundOn) getAC();
+  });
+  document.body.appendChild(muteBtn);
+}
+
+// Score milestone tracking
+let lastMilestone = 0;
+function checkMilestone(s) {
+  const m = Math.floor(s / 500);
+  if (m > lastMilestone) { lastMilestone = m; sndMilestone(); }
+}
+
+/* ═══════════════════════════════════
    GAME LOOP
 ═══════════════════════════════════ */
 function loop() {
@@ -438,7 +637,7 @@ function update() {
 
   /* --- score based on altitude --- */
   const alt = Math.max(0, Math.floor(-cameraY / 5));
-  if (alt > score) { score = alt; updateScoreHUD(); }
+  if (alt > score) { score = alt; updateScoreHUD(); checkMilestone(score); }
 
   /* --- platform collision (only when falling) --- */
   if (player.vy > 0) {
@@ -464,13 +663,16 @@ function update() {
         if (p.type === 'spring') {
           player.vy = JUMP_V * 1.6;
           spawnParticles(player.x + player.w/2, player.y + player.h - cameraY, [232,255,0], 16);
+          sndSpring();
         } else {
           player.vy = JUMP_V;
           spawnParticles(player.x + player.w/2, player.y + player.h - cameraY, [26,26,26], 7);
+          sndJump();
         }
 
         if (p.type === 'crumble' && !p.crumble) {
           p.crumble = true; p.crumbleTimer = 42;
+          sndCrumble();
         }
         break;
       }
@@ -592,6 +794,7 @@ function update() {
 ═══════════════════════════════════ */
 function hitPlayer(ox, oy) {
   spawnParticles(ox, oy, [255,34,0], 22);
+  sndHit();
   lives--;
   updateLivesHUD();
 
@@ -645,6 +848,7 @@ function spawnParticles(x, y, rgb, n) {
 
 function endGame() {
   gameState = 'dead';
+  sndGameOver();
   if (score > hiScore) {
     hiScore = score;
     try { localStorage.setItem('moaiJumpHi', hiScore); } catch(e){}
@@ -1167,6 +1371,9 @@ document.getElementById('ctrl-hint').innerHTML = isMobile
   : 'DESKTOP: ← → ARROW KEYS or A / D<br/>MOBILE: TAP ◀ ▶ BUTTONS';
 document.getElementById('title-hi').textContent='BEST: '+hiScore;
 buildTitleStars();
+buildMuteBtn();
+// Warm up AudioContext on first touch/click anywhere
+document.addEventListener('pointerdown', () => getAC(), { once: true });
 showTitle();
 </script>
 </body>
